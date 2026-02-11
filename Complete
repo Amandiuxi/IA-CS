@@ -1,0 +1,1032 @@
+import javax.swing.*;
+import javax.swing.border.EmptyBorder;
+import java.awt.*;
+import java.awt.event.ActionEvent;
+import java.awt.image.BufferedImage;
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.time.*;
+import java.time.format.DateTimeFormatter;
+import java.util.*;
+import java.util.List;
+
+public class Main {
+
+    static final int DEFAULT_FOCUS_MIN = 25;
+    static final int DEFAULT_BREAK_MIN = 5;
+
+    enum State { IDLE, FOCUS_RUNNING, FOCUS_PAUSED, BREAK_RUNNING, BREAK_PAUSED }
+
+    static final Path APP_DIR = Paths.get(System.getProperty("user.home"), ".pomodoro_csib");
+    static final Path USERS_DIR = APP_DIR.resolve("users");
+
+    // ---------- Simple Models ----------
+
+    static class Step {
+        String text;
+        boolean completed;
+        boolean rewarded;
+
+        Step(String text){ this.text = text == null ? "" : text.trim(); }
+
+        @Override public String toString(){ return (completed ? "✓ " : "• ") + text; }
+    }
+
+    static class Task {
+        String title;
+        int est;
+        int done;
+        List<Step> steps = new ArrayList<>();
+
+        Task(String title, int est){
+            this.title = (title == null || title.trim().isEmpty()) ? "Untitled" : title.trim();
+            this.est = Math.max(1, est);
+        }
+
+        @Override public String toString(){ return title + " [" + done + "/" + est + "]"; }
+    }
+
+    static class Stats {
+        int totalPomodoros = 0;
+        int totalFocusSeconds = 0;
+        int totalBreakSeconds = 0;
+        int totalStepsCompleted = 0;
+
+        LocalDate today = LocalDate.now();
+        int dailyPomodoros = 0;
+        int dailyFocusSeconds = 0;
+        int dailyBreakSeconds = 0;
+        int dailyStepsCompleted = 0;
+
+        int points = 0; // +10 per finished focus, +2 per step (first time)
+        int currentStreak = 0;
+        int longestStreak = 0;
+        LocalDate lastActiveDay = null;
+
+        List<String> badges = new ArrayList<>();
+        LinkedHashMap<LocalDate, Integer> last7 = new LinkedHashMap<>();
+
+        void rollDayIfNeeded(){
+            LocalDate now = LocalDate.now();
+            if (!now.equals(today)){
+                today = now;
+                dailyPomodoros = 0;
+                dailyFocusSeconds = 0;
+                dailyBreakSeconds = 0;
+                dailyStepsCompleted = 0;
+            }
+        }
+
+        void ensureLast7(){
+            LocalDate now = LocalDate.now();
+            LinkedHashMap<LocalDate,Integer> fixed = new LinkedHashMap<>();
+            for (int i=6;i>=0;i--){
+                LocalDate d = now.minusDays(i);
+                fixed.put(d, last7.getOrDefault(d, 0));
+            }
+            last7 = fixed;
+        }
+
+        void addFocusFinished(int seconds){
+            if (seconds <= 0) return;
+
+            rollDayIfNeeded();
+            totalPomodoros++;
+            totalFocusSeconds += seconds;
+
+            dailyPomodoros++;
+            dailyFocusSeconds += seconds;
+
+            points += 10;
+
+            LocalDate d = LocalDate.now();
+            if (lastActiveDay == null) currentStreak = 1;
+            else if (lastActiveDay.equals(d.minusDays(1))) currentStreak++;
+            else if (!lastActiveDay.equals(d)) currentStreak = 1;
+
+            lastActiveDay = d;
+            longestStreak = Math.max(longestStreak, currentStreak);
+
+            last7.put(d, last7.getOrDefault(d, 0) + 1);
+            ensureLast7();
+
+            checkBadges();
+        }
+
+        void addBreakFinished(int seconds){
+            if (seconds <= 0) return;
+
+            rollDayIfNeeded();
+            totalBreakSeconds += seconds;
+            dailyBreakSeconds += seconds;
+        }
+
+        void addStepCompletedFirstTime(){
+            rollDayIfNeeded();
+            totalStepsCompleted++;
+            dailyStepsCompleted++;
+            points += 2;
+            checkBadges();
+        }
+
+        void checkBadges(){
+            unlock("20 Pomodoros", totalPomodoros >= 20);
+            unlock("7-Day Streak", currentStreak >= 7);
+            unlock("1 Hour Focus", totalFocusSeconds >= 3600);
+            unlock("10 Steps", totalStepsCompleted >= 10);
+            unlock("50 Steps", totalStepsCompleted >= 50);
+        }
+
+        void unlock(String badge, boolean cond){
+            if (cond && !badges.contains(badge)) badges.add(badge);
+        }
+
+        String hhmm(int secs){
+            int h = secs / 3600;
+            int m = (secs % 3600) / 60;
+            return String.format("%dh %02dm", h, m);
+        }
+    }
+
+    // ---------- Per-user storage (simple) ----------
+
+    static class UserData {
+        String username;
+        Path dir;
+        Path logCsv;
+        Path statsProps;
+        Path tasksFile;
+
+        UserData(String username){
+            this.username = username;
+            this.dir = USERS_DIR.resolve(username);
+            this.logCsv = dir.resolve("sessions.csv");
+            this.statsProps = dir.resolve("stats.properties");
+            this.tasksFile = dir.resolve("tasks.txt");
+        }
+
+        void ensureDir(){
+            try { Files.createDirectories(dir); }
+            catch (IOException ignored) {}
+        }
+    }
+
+    static void writeLog(UserData u, LocalDateTime when, String taskTitle, int seconds, String type, Component parent){
+        u.ensureDir();
+        try {
+            boolean newFile = !Files.exists(u.logCsv);
+            try (BufferedWriter w = Files.newBufferedWriter(u.logCsv, StandardCharsets.UTF_8,
+                    StandardOpenOption.CREATE, StandardOpenOption.APPEND)) {
+                if (newFile) w.write("datetime,task,seconds,type\n");
+                String safeTask = (taskTitle == null ? "" : taskTitle).replace(",", " ");
+                w.write(when + "," + safeTask + "," + seconds + "," + type + "\n");
+            }
+        } catch (IOException ex){
+            JOptionPane.showMessageDialog(parent, "Could not write session log.\n" + u.logCsv,
+                    "Warning", JOptionPane.WARNING_MESSAGE);
+        }
+    }
+
+    static void saveStats(UserData u, Stats s){
+        u.ensureDir();
+        Properties p = new Properties();
+
+        p.setProperty("totalPomodoros", ""+s.totalPomodoros);
+        p.setProperty("totalFocusSeconds", ""+s.totalFocusSeconds);
+        p.setProperty("totalBreakSeconds", ""+s.totalBreakSeconds);
+        p.setProperty("totalStepsCompleted", ""+s.totalStepsCompleted);
+
+        p.setProperty("today", s.today.toString());
+        p.setProperty("dailyPomodoros", ""+s.dailyPomodoros);
+        p.setProperty("dailyFocusSeconds", ""+s.dailyFocusSeconds);
+        p.setProperty("dailyBreakSeconds", ""+s.dailyBreakSeconds);
+        p.setProperty("dailyStepsCompleted", ""+s.dailyStepsCompleted);
+
+        p.setProperty("points", ""+s.points);
+        p.setProperty("currentStreak", ""+s.currentStreak);
+        p.setProperty("longestStreak", ""+s.longestStreak);
+        p.setProperty("lastActiveDay", s.lastActiveDay == null ? "" : s.lastActiveDay.toString());
+
+        p.setProperty("badges", String.join("|", s.badges));
+
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<LocalDate,Integer> e : s.last7.entrySet()){
+            if (sb.length() > 0) sb.append(",");
+            sb.append(e.getKey()).append("=").append(e.getValue());
+        }
+        p.setProperty("last7", sb.toString());
+
+        try (BufferedWriter w = Files.newBufferedWriter(u.statsProps, StandardCharsets.UTF_8,
+                StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING)) {
+            p.store(w, "Pomodoro stats");
+        } catch (IOException ignored) {}
+    }
+
+    static Stats loadStats(UserData u){
+        u.ensureDir();
+        Stats s = new Stats();
+        s.ensureLast7();
+
+        if (!Files.exists(u.statsProps)) return s;
+
+        Properties p = new Properties();
+        try (BufferedReader r = Files.newBufferedReader(u.statsProps, StandardCharsets.UTF_8)){
+            p.load(r);
+        } catch (IOException ignored){
+            return s;
+        }
+
+        s.totalPomodoros = parseInt(p.getProperty("totalPomodoros"), 0);
+        s.totalFocusSeconds = parseInt(p.getProperty("totalFocusSeconds"), 0);
+        s.totalBreakSeconds = parseInt(p.getProperty("totalBreakSeconds"), 0);
+        s.totalStepsCompleted = parseInt(p.getProperty("totalStepsCompleted"), 0);
+
+        s.today = parseDate(p.getProperty("today"), LocalDate.now());
+        s.dailyPomodoros = parseInt(p.getProperty("dailyPomodoros"), 0);
+        s.dailyFocusSeconds = parseInt(p.getProperty("dailyFocusSeconds"), 0);
+        s.dailyBreakSeconds = parseInt(p.getProperty("dailyBreakSeconds"), 0);
+        s.dailyStepsCompleted = parseInt(p.getProperty("dailyStepsCompleted"), 0);
+
+        s.points = parseInt(p.getProperty("points"), 0);
+        s.currentStreak = parseInt(p.getProperty("currentStreak"), 0);
+        s.longestStreak = parseInt(p.getProperty("longestStreak"), 0);
+
+        String last = p.getProperty("lastActiveDay", "");
+        s.lastActiveDay = last.isBlank() ? null : parseDate(last, null);
+
+        String badges = p.getProperty("badges", "");
+        s.badges.clear();
+        if (!badges.isBlank()) s.badges.addAll(Arrays.asList(badges.split("\\|")));
+
+        String last7 = p.getProperty("last7", "");
+        if (!last7.isBlank()){
+            LinkedHashMap<LocalDate,Integer> m = new LinkedHashMap<>();
+            for (String pair : last7.split(",")){
+                String[] kv = pair.split("=");
+                if (kv.length == 2){
+                    LocalDate d = parseDate(kv[0], null);
+                    int v = parseInt(kv[1], 0);
+                    if (d != null) m.put(d, Math.max(0, v));
+                }
+            }
+            s.last7 = m;
+            s.ensureLast7();
+        } else {
+            s.ensureLast7();
+        }
+
+        s.rollDayIfNeeded();
+        s.checkBadges();
+        return s;
+    }
+
+    // tasks.txt:
+    // TASK|title|est|done
+    // STEP|taskIndex|completed|rewarded|text
+    static void saveTasks(UserData u, List<Task> tasks){
+        u.ensureDir();
+        try (BufferedWriter w = Files.newBufferedWriter(u.tasksFile, StandardCharsets.UTF_8,
+                StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING)) {
+            for (int i=0;i<tasks.size();i++){
+                Task t = tasks.get(i);
+                w.write("TASK|" + clean(t.title) + "|" + t.est + "|" + t.done + "\n");
+                for (Step st : t.steps){
+                    w.write("STEP|" + i + "|" + (st.completed ? 1 : 0) + "|" + (st.rewarded ? 1 : 0) + "|" + clean(st.text) + "\n");
+                }
+            }
+        } catch (IOException ignored) {}
+    }
+
+    static List<Task> loadTasks(UserData u){
+        u.ensureDir();
+        List<Task> tasks = new ArrayList<>();
+        if (!Files.exists(u.tasksFile)) return tasks;
+
+        List<String[]> steps = new ArrayList<>();
+
+        try (BufferedReader r = Files.newBufferedReader(u.tasksFile, StandardCharsets.UTF_8)){
+            String line;
+            while ((line = r.readLine()) != null){
+                if (line.isBlank()) continue;
+                String[] parts = line.split("\\|", -1);
+
+                if (parts[0].equals("TASK") && parts.length >= 4){
+                    String title = parts[1];
+                    int est = parseInt(parts[2], 1);
+                    int done = parseInt(parts[3], 0);
+                    Task t = new Task(title, est);
+                    t.done = Math.max(0, done);
+                    tasks.add(t);
+                } else if (parts[0].equals("STEP") && parts.length >= 5){
+                    steps.add(parts);
+                }
+            }
+        } catch (IOException ignored){
+            return tasks;
+        }
+
+        for (String[] s : steps){
+            int idx = parseInt(s[1], -1);
+            if (idx >= 0 && idx < tasks.size()){
+                Step st = new Step(s[4]);
+                st.completed = parseInt(s[2], 0) == 1;
+                st.rewarded = parseInt(s[3], 0) == 1;
+                tasks.get(idx).steps.add(st);
+            }
+        }
+
+        return tasks;
+    }
+
+    static String clean(String s){
+        if (s == null) return "";
+        return s.replace("|", "/").trim();
+    }
+
+    static int parseInt(String s, int def){
+        try { return Integer.parseInt(s.trim()); }
+        catch (Exception e){ return def; }
+    }
+
+    static LocalDate parseDate(String s, LocalDate def){
+        try { return LocalDate.parse(s.trim()); }
+        catch (Exception e){ return def; }
+    }
+
+    // ---------- Theme + Icon (more readable) ----------
+
+    static class Theme {
+        // Readable purple theme (light background)
+        static final Color BG = new Color(0xF4EEFF);        // very light lavender
+        static final Color CARD = new Color(0x2A0E3F);      // deep purple
+        static final Color FG = new Color(0xFFFFFF);        // white on cards
+        static final Color SUB = new Color(0xE9DCFF);       // soft lavender on cards
+        static final Color ACCENT = new Color(0x7C3AED);    // strong purple
+        static final Color DARK_TEXT = new Color(0x1F1230); // dark text for light areas
+        static final Color OK = new Color(0x22C55E);
+
+        static void apply(){
+            try { UIManager.setLookAndFeel(UIManager.getInstalledLookAndFeels()[1].getClassName()); }
+            catch(Exception ignored){}
+
+            UIManager.put("Panel.background", BG);
+            UIManager.put("OptionPane.background", BG);
+            UIManager.put("OptionPane.messageForeground", DARK_TEXT);
+
+            UIManager.put("Label.foreground", DARK_TEXT);
+
+            UIManager.put("Button.background", ACCENT);
+            UIManager.put("Button.foreground", Color.WHITE);
+
+            UIManager.put("List.background", Color.WHITE);
+            UIManager.put("List.foreground", DARK_TEXT);
+        }
+
+        static Image icon(int size){
+            int s = Math.max(32, size);
+            BufferedImage img = new BufferedImage(s, s, BufferedImage.TYPE_INT_ARGB);
+            Graphics2D g = img.createGraphics();
+            g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+
+            g.setColor(ACCENT);
+            g.fillRoundRect(0,0,s,s,(int)(s*0.25),(int)(s*0.25));
+
+            int pad = (int)(s*0.18);
+            int d = s - 2*pad;
+
+            g.setColor(Color.WHITE);
+            g.setStroke(new BasicStroke(Math.max(2f, s*0.06f), BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+            g.drawOval(pad,pad,d,d);
+
+            int cx = s/2, cy = s/2;
+            g.drawLine(cx, cy, cx, cy - (int)(d*0.30));           // minute hand
+            g.drawLine(cx, cy, cx + (int)(d*0.22), cy);           // hour hand
+            g.fillOval(cx-(int)(s*0.04), cy-(int)(s*0.04), (int)(s*0.08), (int)(s*0.08));
+
+            g.dispose();
+            return img;
+        }
+    }
+
+    static class CardPanel extends JPanel {
+        CardPanel(LayoutManager lm){
+            super(lm);
+            setOpaque(false);
+            setBorder(new EmptyBorder(14,14,14,14));
+        }
+        @Override protected void paintComponent(Graphics g){
+            Graphics2D g2 = (Graphics2D) g.create();
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            g2.setColor(Theme.CARD);
+            g2.fillRoundRect(0,0,getWidth(),getHeight(),22,22);
+            g2.dispose();
+            super.paintComponent(g);
+        }
+    }
+
+    // ---------- APP ----------
+
+    static class App {
+        final UserData user;
+        Stats stats;
+
+        int focusLen = DEFAULT_FOCUS_MIN * 60;
+        int breakLen = DEFAULT_BREAK_MIN * 60;
+
+        State state = State.IDLE;
+        boolean isFocus = true;
+
+        int remaining = focusLen;
+        int intervalStart = focusLen;
+
+        javax.swing.Timer timer;
+
+        DefaultListModel<Task> taskModel = new DefaultListModel<>();
+        Task activeTask = null;
+
+        JFrame frame;
+        JLabel lblState, lblTime, lblActive;
+        JLabel summary; // right panel text
+
+        JButton btnStart, btnPause, btnReset, btnSkip, btnAdd, btnDel, btnSteps, btnReport, btnFocusMode;
+
+        JList<Task> list;
+        boolean focusMode = false;
+
+        JPanel leftPanel, rightPanel;
+
+        App(UserData user){
+            this.user = user;
+            this.stats = loadStats(user);
+            this.stats.ensureLast7();
+
+            List<Task> tasks = loadTasks(user);
+            for (Task t : tasks) taskModel.addElement(t);
+            if (!tasks.isEmpty()) activeTask = tasks.get(0);
+        }
+
+        void saveAll(){
+            saveStats(user, stats);
+            List<Task> tasks = new ArrayList<>();
+            for (int i=0;i<taskModel.size();i++) tasks.add(taskModel.get(i));
+            saveTasks(user, tasks);
+        }
+
+        void build(){
+            Theme.apply();
+
+            frame = new JFrame("Pomodoro — " + user.username);
+            frame.setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
+            frame.setMinimumSize(new Dimension(1120, 640));
+            frame.setLocationRelativeTo(null);
+            frame.setIconImage(Theme.icon(64));
+
+            frame.addWindowListener(new java.awt.event.WindowAdapter() {
+                @Override public void windowClosing(java.awt.event.WindowEvent e) {
+                    saveAll();
+                }
+            });
+
+            JPanel root = new JPanel(new BorderLayout(16,16));
+            root.setBorder(new EmptyBorder(16,16,16,16));
+            frame.setContentPane(root);
+
+            // Top bar
+            JPanel top = new JPanel(new BorderLayout(12,0));
+            top.setOpaque(false);
+
+            JLabel logo = new JLabel("  Pomodoro");
+            logo.setIcon(new ImageIcon(Theme.icon(26)));
+            logo.setForeground(Theme.DARK_TEXT);
+            logo.setFont(logo.getFont().deriveFont(Font.BOLD, 18f));
+            top.add(logo, BorderLayout.WEST);
+
+            JLabel info = new JLabel("User: " + user.username + "   |   Saved in: " + user.dir);
+            info.setForeground(new Color(0x4B2B6D));
+            top.add(info, BorderLayout.CENTER);
+
+            root.add(top, BorderLayout.NORTH);
+
+            // Left (tasks)
+            leftPanel = new CardPanel(new BorderLayout(10,10));
+            leftPanel.add(cardTitle("Tasks"), BorderLayout.NORTH);
+
+            list = new JList<>(taskModel);
+            list.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+            list.setBorder(new EmptyBorder(6,6,6,6));
+            leftPanel.add(new JScrollPane(list), BorderLayout.CENTER);
+
+            JPanel taskButtons = new JPanel(new GridLayout(1,3,8,8));
+            taskButtons.setOpaque(false);
+            btnAdd = pill("+ Add");
+            btnDel = pill("Delete");
+            btnSteps = pill("Steps");
+            taskButtons.add(btnAdd); taskButtons.add(btnDel); taskButtons.add(btnSteps);
+            leftPanel.add(taskButtons, BorderLayout.SOUTH);
+
+            // Center (timer)
+            JPanel center = new CardPanel(new BorderLayout());
+            JPanel c = new JPanel();
+            c.setOpaque(false);
+            c.setLayout(new BoxLayout(c, BoxLayout.Y_AXIS));
+            c.add(Box.createVerticalGlue());
+
+            lblState = cardTitle("Ready to focus ✨");
+            lblState.setAlignmentX(Component.CENTER_ALIGNMENT);
+            c.add(lblState);
+            c.add(Box.createVerticalStrut(10));
+
+            lblTime = new JLabel(mmss(remaining));
+            lblTime.setAlignmentX(Component.CENTER_ALIGNMENT);
+            lblTime.setForeground(Theme.FG);
+            lblTime.setFont(lblTime.getFont().deriveFont(Font.BOLD, 92f));
+            c.add(lblTime);
+
+            c.add(Box.createVerticalStrut(14));
+
+            JPanel controls = new JPanel(new GridLayout(1,5,10,10));
+            controls.setOpaque(false);
+            btnStart = pill("Start");
+            btnPause = pill("Pause");
+            btnReset = pill("Reset");
+            btnSkip  = pill("Skip Break");
+            btnReport= pill("Daily Report");
+            controls.add(btnStart); controls.add(btnPause); controls.add(btnReset); controls.add(btnSkip); controls.add(btnReport);
+            c.add(controls);
+
+            c.add(Box.createVerticalStrut(12));
+
+            btnFocusMode = pill("Focus Mode");
+            btnFocusMode.setAlignmentX(Component.CENTER_ALIGNMENT);
+            c.add(btnFocusMode);
+
+            c.add(Box.createVerticalGlue());
+            center.add(c, BorderLayout.CENTER);
+
+            // Right (stats)
+            rightPanel = new CardPanel(new BorderLayout(10,10));
+            rightPanel.add(cardTitle("Stats & Rewards"), BorderLayout.NORTH);
+
+            JPanel statsBox = new JPanel();
+            statsBox.setOpaque(false);
+            statsBox.setLayout(new BoxLayout(statsBox, BoxLayout.Y_AXIS));
+
+            lblActive = new JLabel("Active task: (none)");
+            lblActive.setForeground(Theme.SUB);
+            statsBox.add(lblActive);
+            statsBox.add(Box.createVerticalStrut(10));
+
+            summary = new JLabel();
+            summary.setForeground(Theme.FG);
+            statsBox.add(summary);
+
+            rightPanel.add(statsBox, BorderLayout.CENTER);
+
+            root.add(leftPanel, BorderLayout.WEST);
+            root.add(center, BorderLayout.CENTER);
+            root.add(rightPanel, BorderLayout.EAST);
+
+            timer = new javax.swing.Timer(1000, this::tick);
+
+            wire();
+
+            // Seed if empty
+            if (taskModel.isEmpty()){
+                Task t1 = new Task("Computer Science IA", 4);
+                t1.steps.add(new Step("Define success criteria"));
+                t1.steps.add(new Step("Implement the timer logic"));
+                t1.steps.add(new Step("Add stats & badges"));
+
+                Task t2 = new Task("Study Math", 3);
+
+                taskModel.addElement(t1);
+                taskModel.addElement(t2);
+                activeTask = t1;
+                saveAll();
+            } else if (activeTask == null && taskModel.size() > 0){
+                activeTask = taskModel.get(0);
+            }
+
+            refresh();
+            frame.setVisible(true);
+        }
+
+        void wire(){
+            btnStart.addActionListener(e -> {
+                if (state == State.IDLE){
+                    startInterval(isFocus ? focusLen : breakLen, isFocus);
+                } else if (state == State.FOCUS_PAUSED || state == State.BREAK_PAUSED){
+                    resume();
+                }
+                refresh();
+            });
+
+            btnPause.addActionListener(e -> {
+                if (state != State.IDLE){
+                    pause();
+                    refresh();
+                }
+            });
+
+            btnReset.addActionListener(e -> {
+                reset();
+                refresh();
+            });
+
+            btnSkip.addActionListener(e -> {
+                skipBreak();
+                refresh();
+            });
+
+            btnReport.addActionListener(e -> dailyReport());
+
+            btnFocusMode.addActionListener(e -> {
+                focusMode = !focusMode;
+                leftPanel.setVisible(!focusMode);
+                rightPanel.setVisible(!focusMode);
+                btnFocusMode.setText(focusMode ? "Exit Focus Mode" : "Focus Mode");
+                frame.revalidate();
+                frame.repaint();
+            });
+
+            btnAdd.addActionListener(e -> { addTask(); refresh(); });
+            btnDel.addActionListener(e -> { deleteTask(); refresh(); });
+            btnSteps.addActionListener(e -> { editSteps(); refresh(); });
+
+            list.addListSelectionListener(e -> {
+                if (!e.getValueIsAdjusting()){
+                    Task t = list.getSelectedValue();
+                    if (t != null) activeTask = t;
+                    refresh();
+                }
+            });
+        }
+
+        void startInterval(int seconds, boolean focus){
+            isFocus = focus;
+            remaining = seconds;
+            intervalStart = seconds;
+
+            state = focus ? State.FOCUS_RUNNING : State.BREAK_RUNNING;
+
+            boolean lock = focus;
+            list.setEnabled(!lock);
+            btnAdd.setEnabled(!lock);
+            btnDel.setEnabled(!lock);
+            btnSteps.setEnabled(!lock);
+
+            timer.start();
+        }
+
+        void pause(){
+            if (state == State.FOCUS_RUNNING) state = State.FOCUS_PAUSED;
+            else if (state == State.BREAK_RUNNING) state = State.BREAK_PAUSED;
+            timer.stop();
+        }
+
+        void resume(){
+            if (state == State.FOCUS_PAUSED) state = State.FOCUS_RUNNING;
+            else if (state == State.BREAK_PAUSED) state = State.BREAK_RUNNING;
+            timer.start();
+        }
+
+        void reset(){
+            timer.stop();
+            state = State.IDLE;
+            remaining = isFocus ? focusLen : breakLen;
+            unlockTasks();
+        }
+
+        void skipBreak(){
+            if (state == State.BREAK_RUNNING || state == State.BREAK_PAUSED){
+                timer.stop();
+
+                int elapsed = Math.max(0, intervalStart - remaining);
+                stats.addBreakFinished(elapsed);
+                writeLog(user, LocalDateTime.now(), "(break)", elapsed, "BREAK_SKIPPED", frame);
+
+                isFocus = true;
+                remaining = focusLen;
+                state = State.IDLE;
+
+                unlockTasks();
+                saveAll();
+            }
+        }
+
+        void unlockTasks(){
+            list.setEnabled(true);
+            btnAdd.setEnabled(true);
+            btnDel.setEnabled(true);
+            btnSteps.setEnabled(true);
+        }
+
+        void tick(ActionEvent e){
+            if (!(state == State.FOCUS_RUNNING || state == State.BREAK_RUNNING)) return;
+
+            remaining--;
+
+            // update UI every second
+            refresh();
+
+            if (remaining <= 0){
+                timer.stop();
+                boolean wasFocus = (state == State.FOCUS_RUNNING);
+
+                if (wasFocus){
+                    if (activeTask != null) activeTask.done++;
+
+                    stats.addFocusFinished(intervalStart);
+                    writeLog(user, LocalDateTime.now(),
+                            activeTask == null ? "(none)" : activeTask.title,
+                            intervalStart, "FOCUS", frame);
+
+                    saveAll();
+
+                    // auto break
+                    startInterval(breakLen, false);
+
+                } else {
+                    stats.addBreakFinished(intervalStart);
+                    writeLog(user, LocalDateTime.now(), "(break)", intervalStart, "BREAK", frame);
+
+                    saveAll();
+
+                    isFocus = true;
+                    remaining = focusLen;
+                    state = State.IDLE;
+
+                    unlockTasks();
+
+                    JOptionPane.showMessageDialog(frame,
+                            "Break finished! Ready for a new focus session 😊",
+                            "Break",
+                            JOptionPane.INFORMATION_MESSAGE);
+                }
+
+                refresh();
+            }
+        }
+
+        void addTask(){
+            JTextField name = new JTextField();
+            JSpinner est = new JSpinner(new SpinnerNumberModel(1,1,50,1));
+
+            JPanel p = new JPanel(new GridLayout(0,1,6,6));
+            p.add(new JLabel("Task name:"));
+            p.add(name);
+            p.add(new JLabel("Estimated pomodoros:"));
+            p.add(est);
+
+            int ok = JOptionPane.showConfirmDialog(frame, p, "Add Task", JOptionPane.OK_CANCEL_OPTION);
+            if (ok == JOptionPane.OK_OPTION){
+                Task t = new Task(name.getText(), (int)est.getValue());
+                taskModel.addElement(t);
+                if (activeTask == null) activeTask = t;
+                list.setSelectedValue(t, true);
+                saveAll();
+            }
+        }
+
+        void deleteTask(){
+            int idx = list.getSelectedIndex();
+            if (idx >= 0){
+                Task removed = taskModel.remove(idx);
+                if (removed == activeTask){
+                    activeTask = taskModel.isEmpty() ? null : taskModel.get(0);
+                }
+                saveAll();
+            }
+        }
+
+        void editSteps(){
+            if (activeTask == null){
+                JOptionPane.showMessageDialog(frame, "Select a task first.");
+                return;
+            }
+
+            DefaultListModel<Step> model = new DefaultListModel<>();
+            for (Step s : activeTask.steps) model.addElement(s);
+
+            JList<Step> stepList = new JList<>(model);
+            stepList.setBorder(new EmptyBorder(6,6,6,6));
+
+            JButton add = pill("+");
+            JButton del = pill("-");
+            JButton toggle = pill("Toggle ✓");
+
+            JPanel btns = new JPanel(new GridLayout(1,3,6,6));
+            btns.setOpaque(false);
+            btns.add(add); btns.add(del); btns.add(toggle);
+
+            add.addActionListener(ev -> {
+                String text = JOptionPane.showInputDialog(frame, "New step:");
+                if (text != null && !text.trim().isEmpty()){
+                    model.addElement(new Step(text.trim()));
+                }
+            });
+
+            del.addActionListener(ev -> {
+                int i = stepList.getSelectedIndex();
+                if (i >= 0) model.remove(i);
+            });
+
+            toggle.addActionListener(ev -> {
+                int i = stepList.getSelectedIndex();
+                if (i >= 0){
+                    Step st = model.get(i);
+                    boolean before = st.completed;
+                    st.completed = !st.completed;
+
+                    if (!before && st.completed && !st.rewarded){
+                        st.rewarded = true;
+                        stats.addStepCompletedFirstTime();
+                        saveAll();
+                    }
+
+                    stepList.repaint();
+                    refresh();
+                }
+            });
+
+            JPanel panel = new JPanel(new BorderLayout(8,8));
+            panel.setBorder(new EmptyBorder(10,10,10,10));
+            panel.add(new JScrollPane(stepList), BorderLayout.CENTER);
+            panel.add(btns, BorderLayout.SOUTH);
+
+            int ok = JOptionPane.showConfirmDialog(frame, panel, "Steps — " + activeTask.title, JOptionPane.OK_CANCEL_OPTION);
+            if (ok == JOptionPane.OK_OPTION){
+                activeTask.steps.clear();
+                for (int i=0;i<model.size();i++) activeTask.steps.add(model.get(i));
+                saveAll();
+            }
+        }
+
+        void dailyReport(){
+            stats.rollDayIfNeeded();
+            double denom = Math.max(1.0, stats.dailyFocusSeconds + stats.dailyBreakSeconds);
+            String ratio = String.format("%.0f%% focus", 100.0 * stats.dailyFocusSeconds / denom);
+
+            String msg =
+                    "User: " + user.username + "\n" +
+                            "Date: " + stats.today.format(DateTimeFormatter.ISO_DATE) + "\n\n" +
+                            "Today\n" +
+                            "• Pomodoros: " + stats.dailyPomodoros + "\n" +
+                            "• Steps: " + stats.dailyStepsCompleted + "\n" +
+                            "• Focus: " + stats.hhmm(stats.dailyFocusSeconds) + "\n" +
+                            "• Break: " + stats.hhmm(stats.dailyBreakSeconds) + " (" + ratio + ")\n\n" +
+                            "Rewards\n" +
+                            "• Points: " + stats.points + "\n" +
+                            "• Streak: " + stats.currentStreak + " (best " + stats.longestStreak + ")\n" +
+                            "• Badges: " + (stats.badges.isEmpty() ? "—" : String.join(", ", stats.badges));
+
+            JOptionPane.showMessageDialog(frame, msg, "Daily Report", JOptionPane.INFORMATION_MESSAGE);
+        }
+
+        void refresh(){
+            // state label + emoji tone
+            String stateText;
+            if (state == State.IDLE){
+                stateText = isFocus ? "Ready to focus ✨" : "Ready for break 🌿";
+            } else if (state == State.FOCUS_RUNNING){
+                stateText = "Focus time 💜";
+            } else if (state == State.FOCUS_PAUSED){
+                stateText = "Focus paused ⏸️";
+            } else if (state == State.BREAK_RUNNING){
+                stateText = "Break time ☕";
+            } else {
+                stateText = "Break paused ⏸️";
+            }
+            lblState.setText(stateText);
+
+            lblTime.setText(mmss(remaining));
+            lblActive.setText("Active task: " + (activeTask == null ? "(none)" : activeTask.toString()));
+
+            // Start button label: Start vs Resume
+            if (state == State.FOCUS_PAUSED || state == State.BREAK_PAUSED) btnStart.setText("Resume");
+            else btnStart.setText("Start");
+
+            // controls enabled/disabled
+            boolean running = (state == State.FOCUS_RUNNING || state == State.BREAK_RUNNING);
+            btnStart.setEnabled(!running);              // start disabled while running, enabled if idle or paused
+            btnPause.setEnabled(state != State.IDLE);   // pause enabled in running/paused
+            btnReset.setEnabled(state != State.IDLE);
+            btnSkip.setEnabled(state == State.BREAK_RUNNING || state == State.BREAK_PAUSED);
+
+            // right summary
+            stats.rollDayIfNeeded();
+            String badgesText = stats.badges.isEmpty() ? "—" : String.join(", ", stats.badges);
+
+            summary.setText("<html>"
+                    + "<b>Points:</b> " + stats.points + "<br>"
+                    + "<b>Streak:</b> " + stats.currentStreak + " (best " + stats.longestStreak + ")<br><br>"
+                    + "<b>Today:</b> " + stats.dailyPomodoros + " pomodoros, " + stats.dailyStepsCompleted + " steps<br>"
+                    + "<b>Focus/Break:</b> " + stats.hhmm(stats.dailyFocusSeconds) + " / " + stats.hhmm(stats.dailyBreakSeconds) + "<br><br>"
+                    + "<b>Badges:</b> " + badgesText
+                    + "</html>");
+
+            frame.repaint();
+        }
+
+        JLabel cardTitle(String s){
+            JLabel l = new JLabel(s);
+            l.setForeground(Theme.FG);
+            l.setFont(l.getFont().deriveFont(Font.BOLD, 16f));
+            return l;
+        }
+
+        JButton pill(String text){
+            JButton b = new JButton(text);
+            b.setFocusPainted(false);
+            b.setBorder(BorderFactory.createEmptyBorder(10,14,10,14));
+            return b;
+        }
+
+        String mmss(int sec){
+            sec = Math.max(0, sec);
+            return String.format("%02d:%02d", sec/60, sec%60);
+        }
+    }
+
+    // ---------- Login (simple) ----------
+
+    static String sanitizeUser(String raw){
+        if (raw == null) return null;
+        String s = raw.trim().toLowerCase(Locale.ROOT);
+        s = s.replaceAll("[^a-z0-9_-]", "");
+        return s.isBlank() ? null : s;
+    }
+
+    static List<String> existingUsers(){
+        try {
+            if (!Files.exists(USERS_DIR)) return List.of();
+            List<String> users = new ArrayList<>();
+            try (DirectoryStream<Path> ds = Files.newDirectoryStream(USERS_DIR)){
+                for (Path p : ds){
+                    if (Files.isDirectory(p)) users.add(p.getFileName().toString());
+                }
+            }
+            users.sort(String::compareToIgnoreCase);
+            return users;
+        } catch (IOException e){
+            return List.of();
+        }
+    }
+
+    static UserData login(){
+        try { Files.createDirectories(USERS_DIR); } catch (IOException ignored) {}
+
+        List<String> users = existingUsers();
+        ImageIcon icon = new ImageIcon(Theme.icon(48));
+
+        if (!users.isEmpty()){
+            String[] options = new String[users.size() + 1];
+            for (int i=0;i<users.size();i++) options[i] = users.get(i);
+            options[users.size()] = "+ Create new user";
+
+            String pick = (String) JOptionPane.showInputDialog(
+                    null,
+                    "Choose a user (or create one):",
+                    "Login",
+                    JOptionPane.QUESTION_MESSAGE,
+                    icon,
+                    options,
+                    options[0]
+            );
+
+            if (pick == null) return null;
+
+            if (pick.equals("+ Create new user")){
+                String raw = JOptionPane.showInputDialog(null, "New username (letters/numbers/_/-):", "Create User", JOptionPane.QUESTION_MESSAGE);
+                String u = sanitizeUser(raw);
+                if (u == null){
+                    JOptionPane.showMessageDialog(null, "Invalid username.", "Login", JOptionPane.WARNING_MESSAGE);
+                    return null;
+                }
+                return new UserData(u);
+            } else {
+                return new UserData(pick);
+            }
+        }
+
+        String raw = JOptionPane.showInputDialog(null, "Create your first username (letters/numbers/_/-):", "Create User", JOptionPane.QUESTION_MESSAGE);
+        String u = sanitizeUser(raw);
+        if (u == null){
+            JOptionPane.showMessageDialog(null, "Invalid username.", "Login", JOptionPane.WARNING_MESSAGE);
+            return null;
+        }
+        return new UserData(u);
+    }
+
+    public static void main(String[] args) {
+        SwingUtilities.invokeLater(() -> {
+            Theme.apply();
+            UserData user = login();
+            if (user == null) return;
+
+            App app = new App(user);
+            app.build();
+        });
+    }
+}
